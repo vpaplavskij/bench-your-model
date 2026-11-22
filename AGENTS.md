@@ -13,7 +13,8 @@ uv run bench all --model <name> --endpoint http://localhost:8080/v1 \
 ```
 
 - `bench all` runs **quality → perf → dev** back-to-back into ONE run folder. It is the only command you normally need.
-- Subcommands: `quality` (default when no subcommand given), `perf`, `dev`, `all`, `mock`.
+- Subcommands: `quality` (default when no subcommand given), `perf`, `dev`, `all`, `judge`, `mock`.
+- `bench judge <run-folder> --endpoint <other>/v1 [--model <name>]` re-scores a recorded run's open tasks (o1–o3) with whatever server is up now and writes `judge.{json,md}` into that run folder (overwrites on re-judge; `quality.*` untouched). Use it when the PC can only serve one model at a time: run the benchmark with the subject model, then swap in a judge model.
 - Smoke test without a model: `uv run bench mock --port 8090 --model mock-model` (stdlib-only mock OpenAI server). Point a `bench all` run at it to verify plumbing (SSE parsing, scoring, result folders).
 - The mock's answers are keyed on prompt substrings in `mockserver._detect`; unmatched prompts get a `tok tok…` filler that scores/fails. A full `bench mock` smoke run passes 11/11 structured (agent tasks s4/a1–a5 are driven conversationally) and 13/13 dev; o1–o3 are judge-scored from a canned rubric answer.
 - Test suite: `uv run pytest` (full, ~60 s incl. the slow dev-timeout test) or
@@ -46,6 +47,7 @@ results/<MODEL>-<QUANT>/<run-ts>/    # <run-ts> = UTC timestamp; re-runs append
 | quality (14 tasks: s1–s6 structured, a1–a5 agent, o1–o3 open/LLM-judge) | `runner.py` (orchestrator, agent multi-turn loop), `tasks.py` (task defs), `scoring.py` (checkers + judge), `client.py` (SSE client, token accounting) |
 | perf (TTFT, prefill/decode tok/s, ITL, stalls, bottleneck diagnosis) | `perf.py` |
 | dev (13 jobs d1–d13: code/debug/refactor/multi/thinking) | `dev.py` (runs model code, composite score), `devtasks.py` (task defs + checkers) |
+| deferred judge (re-score recorded o1–o3 on another server) | `judge.py` (reads `quality.json`, writes `judge.{json,md}`) |
 | shared | `cli.py` (argparse dispatch), `config.py` (`RunConfig`), `report.py` (result-folder path helpers only), `humanize.py` (md formatters), `mockserver.py` |
 
 ## Adding / fixing tasks
@@ -61,6 +63,7 @@ results/<MODEL>-<QUANT>/<run-ts>/    # <run-ts> = UTC timestamp; re-runs append
 
 - `RUN.md` — strict runbook for the *model* that runs a benchmark.
 - `BENCHMARK_INSTRUCTIONS.md` — rules for the *model under test* (it is a subject, not an operator: no file edits, no commands, no re-runs).
+- `JUDGE.md` — strict runbook for the *judge model*: point a server's model at this file and it runs `bench judge` on a recorded run folder itself.
 - `REPORT_SPEC.md` — the reporting contract above, with legacy-run backfill procedure.
 
 ## Gotchas
@@ -77,3 +80,17 @@ results/<MODEL>-<QUANT>/<run-ts>/    # <run-ts> = UTC timestamp; re-runs append
 - The dev harness executes model code in a guarded `exec` namespace (imports of fs/net/subprocess/threading/async modules — os, sys, socket, subprocess, shutil, tempfile, pathlib, urllib, asyncio, pickle, … — and `open()` are blocked; json/re/math/collections/itertools stay available). The blocklist does **not** stop attribute-level escapes (`().__class__.__mro__[1].__subclasses__()` etc.). Fine for trusted local models, **do not point it at untrusted remote endpoints**; a subprocess sandbox with rlimits is the upgrade path (brief C4).
 - Don't kill processes on the machine while benchmarking (llama-server / Unsloth Studio / mock servers may be running).
 - Prompt sizes in perf are approximate (~1 token/word filler); actual counts come from server `usage`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues on `vpaplavskij/bench-your-model` (via `gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.

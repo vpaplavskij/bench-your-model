@@ -1,11 +1,12 @@
 """CLI entry point.
 
-Six subcommands share one executable:
+Seven subcommands share one executable:
 
 * ``bench quality ...``  — accuracy harness (structured + open/LLM-judge)
 * ``bench perf ...``     — speed benchmark (prefill/decode, TTFT, bottlenecks)
 * ``bench dev ...``      — developer/coding tasks (accuracy, errors, total time)
 * ``bench all ...``      — run all three back-to-back into ONE run folder
+* ``bench judge ...``    — re-judge a recorded run's open tasks with another server
 * ``bench mock ...``     — start a stdlib-only mock OpenAI server (smoke tests)
 
 Running ``bench ...`` with no subcommand defaults to ``quality``.
@@ -16,6 +17,7 @@ Every run lands in a per-model folder:  ``<root>/<model>-<QUANT>/<run-ts>/``
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -263,6 +265,45 @@ def _run_all(argv: list[str]) -> int:
     return 0
 
 
+def _judge_parser():
+    import argparse
+
+    p = argparse.ArgumentParser(
+        prog="bench judge",
+        description="Re-judge a recorded run's open tasks (o1–o3) with a different server.",
+    )
+    p.add_argument("run", help="run folder, e.g. results/<MODEL>-<QUANT>/<run-ts>")
+    p.add_argument("--endpoint", default=os.environ.get("BENCH_ENDPOINT", "http://localhost:8080/v1"))
+    p.add_argument("--model", default=None, help="judge model (default: first model served)")
+    p.add_argument("--api-key", default=os.environ.get("BENCH_API_KEY", "none"))
+    p.add_argument("--timeout", type=float, default=300.0)
+    return p
+
+
+def _run_judge(argv: list[str]) -> int:
+    from pathlib import Path
+
+    from .judge import judge_run, render_judge_markdown
+
+    args = _judge_parser().parse_args(argv)
+    run_dir = Path(args.run)
+    if not (run_dir / "quality.json").exists():
+        print(f"ERROR: {run_dir} has no quality.json — point at a recorded run folder.",
+              file=sys.stderr)
+        return 1
+    doc = judge_run(run_dir, args.endpoint, model=args.model,
+                    api_key=args.api_key, timeout_s=args.timeout)
+    jp = run_dir / "judge.json"
+    mp = run_dir / "judge.md"
+    jp.write_text(json.dumps(doc, indent=2))
+    mp.write_text(render_judge_markdown(doc))
+    s = doc["summary"]
+    print(f"\nJudged: {s['judged']}/{len(doc['tasks'])} open task(s)"
+          + (f"  |  overall: {s['overall']:.2f}" if s["overall"] is not None else ""))
+    print(f"\nResults written to:\n  {jp}\n  {mp}")
+    return 0
+
+
 def _run_mock(argv: list[str]) -> int:
     from .mockserver import main as mock_main
 
@@ -272,7 +313,7 @@ def _run_mock(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(argv) if argv is not None else sys.argv[1:]
     # Dispatch on the first token BEFORE parsing, so `bench <mode> --help` works.
-    mode = argv[0] if argv and argv[0] in ("quality", "perf", "dev", "all", "mock") else "quality"
+    mode = argv[0] if argv and argv[0] in ("quality", "perf", "dev", "all", "judge", "mock") else "quality"
     # Drop the subcommand token only when it was typed explicitly ("bench quality ...").
     rest = argv[1:] if argv and argv[0] == mode else argv
 
@@ -282,6 +323,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_dev(rest)
     if mode == "all":
         return _run_all(rest)
+    if mode == "judge":
+        return _run_judge(rest)
     if mode == "mock":
         return _run_mock(rest)
 
