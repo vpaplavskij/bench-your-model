@@ -1,12 +1,9 @@
 """Task definitions.
 
-Two suites:
-
-* ``structured`` — deterministic tasks with objective scoring (JSON-schema
-  output, tool/function calling, exact-match fields, multi-turn agentic
-  workflows).
-* ``open`` — open-ended instruction-following; scored by an LLM judge on a
-  0-1 rubric per dimension.
+The quality standard is entirely deterministic: ``structured`` tasks scored by
+exact-match checkers, native tool/function calling, and multi-turn agentic
+workflows. There is no LLM-judge suite (self-judged prose was not
+discriminative and made the results expensive to reproduce).
 
 Each task is a plain dict so it stays easy to inspect and extend.
 
@@ -145,24 +142,6 @@ def _agent_step_flight(env: dict, name: str, args: dict) -> dict:
 # Suite 1: structured (deterministic scoring)
 # --------------------------------------------------------------------------- #
 STRUCTURED_TASKS: list[dict] = [
-    {
-        "id": "s1",
-        "name": "simple arithmetic",
-        "suite": "structured",
-        "kind": "json",
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are a calculator. Return ONLY a JSON object with the "
-                    'integer field "answer".'
-                ),
-            },
-            {"role": "user", "content": "What is 17 * 23 + 5?"},
-        ],
-        "schema": ANSWER_SCHEMA,
-        "check": lambda out: out.get("answer") == 396,
-    },
     {
         "id": "s2",
         "name": "multi-step arithmetic",
@@ -318,6 +297,132 @@ STRUCTURED_TASKS: list[dict] = [
         },
         "check": lambda out: (
             out.get("answer") == 740 and len(out.get("steps", [])) >= 2
+        ),
+    },
+    {
+        # Saturation guard: the first six tasks were solved by every tested
+        # model, so this one requires optimizing two independent purchase
+        # quantities (pack vs single) instead of one arithmetic step.
+        "id": "s7",
+        "name": "minimum purchase cost (structured)",
+        "suite": "structured",
+        "kind": "json",
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a careful problem solver. Return ONLY a JSON object with "
+                    'the integer field "answer".'
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "A shop sells notebooks in packs of 3 for $4.50, or singly for $1.80 each. "
+                    "Pens come in packs of 5 for $6.00, or singly for $1.50 each. You must buy "
+                    "exactly 20 notebooks and exactly 12 pens (no returns or extra items). "
+                    "What is the minimum total cost in cents?"
+                ),
+            },
+        ],
+        # Notebooks: 6 packs (18) + 2 singles = 2700 + 360 = 3060 cents
+        # (7 packs would be 21 notebooks). Pens: 2 packs (10) + 2 singles =
+        # 1200 + 300 = 1500. Total 4560.
+        "schema": ANSWER_SCHEMA,
+        "check": lambda out: out.get("answer") == 4560,
+    },
+    {
+        # Tool selection with distractors: the one correct call carries all the
+        # arguments the user already supplied. A model that calls lookup_order
+        # first (or refunds the wrong amount) fails.
+        "id": "s8",
+        "name": "tool call — choose among distractors",
+        "suite": "structured",
+        "kind": "tools",
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Call the single tool that performs the user's request, with the correct "
+                    "arguments. The user already supplied every value you need; do not look up "
+                    "information you were given, and do not call more than one tool."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Please refund order A-1042 in full. The charge was $84.00 and the reason "
+                    "is 'damaged item'."
+                ),
+            },
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_order",
+                    "description": "Look up an order's status and total by order id.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"order_id": {"type": "string"}},
+                        "required": ["order_id"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "refund_order",
+                    "description": "Refund a paid order for a given amount.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "order_id": {"type": "string"},
+                            "amount_cents": {"type": "integer"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["order_id", "amount_cents", "reason"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "cancel_order",
+                    "description": "Cancel an unshipped order. Does not refund money.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "order_id": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["order_id", "reason"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "send_email",
+                    "description": "Send an email to a customer.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "to": {"type": "string"},
+                            "subject": {"type": "string"},
+                            "body": {"type": "string"},
+                        },
+                        "required": ["to", "subject", "body"],
+                    },
+                },
+            },
+        ],
+        "check": lambda calls: (
+            len(calls) == 1
+            and calls[0].get("name") == "refund_order"
+            and calls[0].get("arguments", {}).get("order_id") == "A-1042"
+            and calls[0].get("arguments", {}).get("amount_cents") == 8400
+            and "damaged" in str(calls[0].get("arguments", {}).get("reason", "")).lower()
         ),
     },
 ]
@@ -751,6 +856,92 @@ def _check_build_order(content: str) -> bool:
     return True
 
 
+# --- shared: support tickets (a6) ------------------------------------------ #
+# Deliberately includes near-misses: wrong severity (T-3), too new (T-4),
+# not open (T-5), and already resolved (T-6). A model that escalates "all
+# urgent-looking tickets" or ignores the state filter fails.
+_TICKETS = {
+    "T-1": {"severity": "P1", "status": "open", "age_hours": 72,
+            "owner": None, "escalated": False},
+    "T-2": {"severity": "P2", "status": "open", "age_hours": 50,
+            "owner": None, "escalated": False},
+    "T-3": {"severity": "P3", "status": "open", "age_hours": 80,
+            "owner": None, "escalated": False},
+    "T-4": {"severity": "P2", "status": "open", "age_hours": 30,
+            "owner": None, "escalated": False},
+    "T-5": {"severity": "P1", "status": "in_progress", "age_hours": 90,
+            "owner": "sam", "escalated": False},
+    "T-6": {"severity": "P2", "status": "resolved", "age_hours": 100,
+            "owner": None, "escalated": False},
+}
+
+_TICKET_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_tickets",
+            "description": ("List every support ticket with id, severity, status, "
+                            "age_hours, owner and escalated."),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "escalate_ticket",
+            "description": ("Escalate one ticket: set escalated=true and assign it "
+                            "to the given owner. Returns the updated ticket."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "owner": {"type": "string"},
+                },
+                "required": ["id", "owner"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_ticket",
+            "description": "Close a ticket. Do not use unless the user asks to close it.",
+            "parameters": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+            },
+        },
+    },
+]
+
+
+def _agent_env_tickets() -> dict:
+    return {"calls": 0, "tickets": {k: dict(v) for k, v in _TICKETS.items()}}
+
+
+def _agent_step_tickets(env: dict, name: str, args: dict) -> dict:
+    env["calls"] += 1
+    if name == "list_tickets":
+        return {"tickets": [{"id": k, **v} for k, v in env["tickets"].items()]}
+    if name == "escalate_ticket":
+        tid = str(args.get("id", "")).strip()
+        rec = env["tickets"].get(tid)
+        if rec is None:
+            return {"error": f"not found: {tid}"}
+        rec["escalated"] = True
+        rec["owner"] = str(args.get("owner", ""))
+        return {"id": tid, **rec}
+    if name == "close_ticket":
+        tid = str(args.get("id", "")).strip()
+        rec = env["tickets"].get(tid)
+        if rec is None:
+            return {"error": f"not found: {tid}"}
+        rec["status"] = "closed"
+        return {"id": tid, **rec}
+    return {"error": f"unknown tool: {name}"}
+
+
 AGENT_TASKS: list[dict] = [
     {
         "id": "a1",
@@ -934,65 +1125,50 @@ AGENT_TASKS: list[dict] = [
         # the valid order is uniquely forced: core, utils, net, app, cli).
         "check": lambda env, content: _check_build_order(content),
     },
-]
-
-
-# --------------------------------------------------------------------------- #
-# Suite 2: open-ended (LLM-judge scored)
-# --------------------------------------------------------------------------- #
-OPEN_TASKS: list[dict] = [
     {
-        "id": "o1",
-        "name": "summarization — faithfulness + brevity",
-        "suite": "open",
+        "id": "a6",
+        "name": "agent — SLA escalation (multi-turn filtering)",
+        "suite": "structured",
+        "kind": "agent",
         "messages": [
-            {"role": "user", "content": (
-                "Summarize the following paragraph in exactly 2 sentences:\n\n"
-                "The Great Barrier Reef, located off the coast of Queensland in Australia, is the "
-                "world's largest structure made by living organisms. It can be seen from space and "
-                "spans over 2,300 kilometers. The reef supports thousands of species of fish, coral, "
-                "and marine plants. However, rising ocean temperatures, pollution, and storms are "
-                "causing widespread coral bleaching, threatening the ecosystem's survival in the coming decades."
-            )},
+            {
+                "role": "system",
+                "content": (
+                    "You can call tools. Use them to complete the user's request step by step. "
+                    "When you are done, reply with a short final answer and stop calling tools."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Escalate every ticket that is still open, has severity P1 or P2, and is "
+                    "older than 48 hours. Set escalated to true and assign each one to 'sre'. "
+                    "Do not change anything else. In your final answer, list the ticket ids "
+                    "you escalated."
+                ),
+            },
         ],
-        "judge_rubric": {
-            "faithfulness": "Is the summary factually accurate with respect to the source paragraph (no invented facts)?",
-            "brevity": "Does it follow the instruction of exactly 2 sentences?",
-        },
-    },
-    {
-        "id": "o2",
-        "name": "formatting — bullet list",
-        "suite": "open",
-        "messages": [
-            {"role": "user", "content": (
-                "List exactly 5 benefits of regular exercise, one per line, each starting with a dash (-). "
-                "Do not add any other text."
-            )},
-        ],
-        "judge_rubric": {
-            "instruction_following": "Are there exactly 5 items, one per line, each starting with '-'?",
-            "quality": "Are all five items genuine benefits of regular exercise?",
-        },
-    },
-    {
-        "id": "o3",
-        "name": "tone — professional email",
-        "suite": "open",
-        "messages": [
-            {"role": "user", "content": (
-                "Write a short, polite email to a client explaining that their order will be delayed by one week "
-                "due to a supplier issue. Offer a 10% discount as compensation. Keep it under 120 words."
-            )},
-        ],
-        "judge_rubric": {
-            "instruction_following": "Does it mention the one-week delay, the supplier cause, and the 10% discount?",
-            "tone": "Is the tone professional and polite (not apologetic-to-a-fault, not casual)?",
-        },
+        "tools": _TICKET_TOOLS,
+        "env_factory": lambda: _agent_env_tickets(),
+        "step": _agent_step_tickets,
+        "max_steps": 10,
+        # Exactly T-1 and T-2 qualify. T-3 is P3, T-4 is 30h old, T-5 is
+        # in_progress, T-6 is resolved — all must stay untouched.
+        "check": lambda env, content: (
+            env["tickets"]["T-1"]["escalated"] is True
+            and env["tickets"]["T-1"]["owner"] == "sre"
+            and env["tickets"]["T-2"]["escalated"] is True
+            and env["tickets"]["T-2"]["owner"] == "sre"
+            and env["tickets"]["T-3"] == _TICKETS["T-3"]
+            and env["tickets"]["T-4"] == _TICKETS["T-4"]
+            and env["tickets"]["T-5"] == _TICKETS["T-5"]
+            and env["tickets"]["T-6"] == _TICKETS["T-6"]
+        ),
     },
 ]
 
-ALL_TASKS: list[dict] = STRUCTURED_TASKS + AGENT_TASKS + OPEN_TASKS
+
+ALL_TASKS: list[dict] = STRUCTURED_TASKS + AGENT_TASKS
 
 
 def tasks_for_suite(suite: str) -> list[dict]:
@@ -1000,6 +1176,4 @@ def tasks_for_suite(suite: str) -> list[dict]:
         return STRUCTURED_TASKS
     if suite == "agent":
         return AGENT_TASKS
-    if suite == "open":
-        return OPEN_TASKS
     return ALL_TASKS

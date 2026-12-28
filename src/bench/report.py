@@ -7,15 +7,17 @@ one folder:
     results/
       <model>-<QUANT>/              # one folder per model+quant pair
         2026-11-09T15-30-12Z/       # one subfolder per run (UTC timestamp)
-          quality.json / perf.json / dev.json
-          quality.md   / perf.md   / dev.md
+          quality.json / perf.json / dev.json / ab.json
+          quality.md   / perf.md   / dev.md   / ab.md
+          ab-work/                    # ab only: answers, tests, logs
 
-``bench all`` runs the three standards back-to-back into one run folder.
+``bench all`` runs quality, perf, dev and ab back-to-back into one run folder.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,6 +71,17 @@ def run_ts(root: str | Path, model: str, quant: str | None = None) -> str:
             ts = f"{now_ts()}-{n}"
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically.
+
+    A crash mid-write must never leave a 0-byte ``quality.json`` that looks
+    like a recorded run. Write a sibling temp file and rename it into place.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def write_standard(
     root: str | Path,
     model: str,
@@ -84,6 +97,31 @@ def write_standard(
     rdir.mkdir(parents=True, exist_ok=True)
     jp = rdir / f"{std}.json"
     mp = rdir / f"{std}.md"
-    jp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    mp.write_text(md, encoding="utf-8")
+    _atomic_write(jp, json.dumps(doc, indent=2))
+    _atomic_write(mp, md)
     return jp, mp
+
+
+def write_status(
+    root: str | Path,
+    model: str,
+    folder_ts: str,
+    status: str,
+    quant: str | None = None,
+    completed: list[str] | None = None,
+) -> Path:
+    """Write ``run-status.json`` (``running`` / ``completed`` / ``aborted``).
+
+    Atomic so an interrupted run is explicit instead of looking like a run
+    whose standards are simply missing.
+    """
+    rdir = run_folder(model_dir(root, model, quant=quant), folder_ts)
+    rdir.mkdir(parents=True, exist_ok=True)
+    path = rdir / "run-status.json"
+    doc = {
+        "status": status,
+        "updated": datetime.now(timezone.utc).isoformat(),
+        "completed": completed or [],
+    }
+    _atomic_write(path, json.dumps(doc, indent=2))
+    return path

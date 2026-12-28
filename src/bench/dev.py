@@ -7,8 +7,8 @@ For each task in :data:`devtasks.DEV_TASKS`:
   4. record pass/fail, any runtime errors, and total wall time.
 
 A composite score ranks which model best suits developer work:
-    accuracy (pass rate) is primary; runtime-error-free execution and lower
-    total time break ties / add signal.
+    accuracy (pass rate) is primary; runtime errors and request failures are
+    penalised. Execution time is reported for context, not scored.
 """
 
 from __future__ import annotations

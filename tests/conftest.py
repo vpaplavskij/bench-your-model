@@ -72,8 +72,9 @@ class FakeClient:
         return r
 
 
-def answer_client(content: str) -> FakeClient:
-    return FakeClient([ChatResult(ok=True, content=content, raw_finish_reason="stop",
+def answer_client(content: str, finish_reason: str = "stop") -> FakeClient:
+    return FakeClient([ChatResult(ok=True, content=content,
+                                  raw_finish_reason=finish_reason,
                                   stream_chunks=1, ttft_ms=1.0, total_ms=1.0,
                                   prompt_tokens=10, completion_tokens=10)])
 

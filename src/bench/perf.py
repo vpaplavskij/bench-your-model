@@ -91,6 +91,7 @@ class PerfPoint:
 
     prompt_size: int                      # requested ~tokens
     actual_prompt_tokens: int | None = None
+    output_tokens: int | None = None      # per-point cap (raised for thinking-only runs)
     runs: list[PerfRun] = field(default_factory=list)
 
     @property
@@ -177,30 +178,51 @@ def run_perf_sweep(
     points: list[PerfPoint] = []
     for size in prompt_sizes:
         prompt, _ = _prompt_of_size(size)
-        point = PerfPoint(prompt_size=size)
-        print(f"  prompt ~{size} tok | warmup {warmup_runs}x + measure {measure_runs}x "
-              f"(output capped at {output_tokens})")
-        for _ in range(warmup_runs):
-            warmup(client, prompt, output_tokens)
-        time.sleep(settle_s)  # let server settle between sizes
-        for i in range(measure_runs):
-            r = _time_request(client, prompt, output_tokens)
-            point.runs.append(r)
-            status = "ok " if r.ok else "ERR"
-            print(f"    [{status}] ttft={r.ttft_ms and round(r.ttft_ms)}ms "
-                  f"total={round(r.total_ms)}ms prefill={r.prefill_tps and round(r.prefill_tps)}t/s "
-                  f"decode={r.decode_tps and round(r.decode_tps)}t/s "
-                  f"itl_mean={r.itl_mean_ms and round(r.itl_mean_ms)}ms")
-            time.sleep(0.5)
-        if point.ok_runs:
-            # Some servers never report `usage` in streamed responses; don't
-            # crash — just leave actual_prompt_tokens as None.
-            vals = [r.prompt_tokens for r in point.ok_runs if r.prompt_tokens]
-            point.actual_prompt_tokens = max(vals) if vals else None
+        budget = output_tokens
+        for attempt in (0, 1, 2):
+            point = PerfPoint(prompt_size=size, output_tokens=budget)
+            print(f"  prompt ~{size} tok | warmup {warmup_runs}x + measure {measure_runs}x "
+                  f"(output capped at {budget})")
+            for _ in range(warmup_runs):
+                warmup(client, prompt, budget)
+            time.sleep(settle_s)  # let server settle between sizes
+            for i in range(measure_runs):
+                r = _time_request(client, prompt, budget)
+                point.runs.append(r)
+                status = "ok " if r.ok else "ERR"
+                print(f"    [{status}] ttft={r.ttft_ms and round(r.ttft_ms)}ms "
+                      f"total={round(r.total_ms)}ms prefill={r.prefill_tps and round(r.prefill_tps)}t/s "
+                      f"decode={r.decode_tps and round(r.decode_tps)}t/s "
+                      f"itl_mean={r.itl_mean_ms and round(r.itl_mean_ms)}ms")
+                time.sleep(0.5)
+            if point.ok_runs:
+                # Some servers never report `usage` in streamed responses; don't
+                # crash — just leave actual_prompt_tokens as None.
+                vals = [r.prompt_tokens for r in point.ok_runs if r.prompt_tokens]
+                point.actual_prompt_tokens = max(vals) if vals else None
+            # A high-thinking model can spend the whole cap on reasoning and
+            # never emit an answer token. Retry that point once with a larger
+            # cap so answer decode is actually measured (token-optimal: only
+            # thinking models pay the extra generation cost).
+            if attempt == 0 and budget < _MAX_OUTPUT_TOKENS and _reasoning_only(point):
+                budget = min(budget * 4, _MAX_OUTPUT_TOKENS)
+                print(f"    reasoning consumed the whole {point.output_tokens}-token cap — "
+                      f"retrying this point at {budget}")
+                continue
+            break
         points.append(point)
 
     client.close()
     return _assemble(cfg, server_info, points, output_tokens, warmup_runs)
+
+
+_MAX_OUTPUT_TOKENS = 4096
+
+
+def _reasoning_only(point: PerfPoint) -> bool:
+    """True when every successful run produced reasoning but no answer tokens."""
+    ok = point.ok_runs
+    return bool(ok) and all(r.content_chunks == 0 and r.reasoning_chunks > 0 for r in ok)
 
 
 def _med(vals: list) -> float | None:
@@ -325,6 +347,7 @@ def _assemble(cfg, server_info: dict, points: list[PerfPoint], output_tokens: in
         doc_points.append({
             "prompt_size": p.prompt_size,
             "actual_prompt_tokens": p.actual_prompt_tokens,
+            "output_tokens": p.output_tokens,
             "runs_ok": len(ok),
             "runs_total": len(p.runs),
             "errors": [r.error for r in p.runs if not r.ok],
@@ -359,6 +382,7 @@ def _assemble(cfg, server_info: dict, points: list[PerfPoint], output_tokens: in
             "model": cfg.model,
             "endpoint": cfg.endpoint,
             "output_tokens": output_tokens,
+            "output_tokens_by_point": {p.prompt_size: p.output_tokens for p in points},
             "measure_runs": len(points[0].runs) if points else 0,
             "warmup_runs": warmup_runs,
             # How the SERVER serves the model (Unsloth Studio / llama.cpp), not
@@ -385,9 +409,12 @@ def render_perf_markdown(doc: dict) -> str:
 
     plain: list[str] = []
     reasoning = sum(pt.get("reasoning_chunks_total") or 0 for pt in doc["points"])
-    if h.get("prefill_tps_median") is not None:
+    if h.get("prefill_tps_median") is not None and h.get("decode_tps_median") is not None:
         plain.append(f"- It **reads** your question at about **{fmt_tps(h['prefill_tps_median'])}** "
                      f"and **writes** the answer at about **{fmt_tps(h['decode_tps_median'])}**.")
+    elif h.get("prefill_tps_median") is not None:
+        plain.append(f"- It **reads** your question at about **{fmt_tps(h['prefill_tps_median'])}**; "
+                     "answer write speed is not measurable (no answer tokens were produced).")
     else:
         plain.append("- Read speed could not be measured (server did not report prompt size).")
     if reasoning:
@@ -398,11 +425,21 @@ def render_perf_markdown(doc: dict) -> str:
     if h.get("ttft_ms_median") is not None:
         plain.append(f"- First word arrives after **{fmt_ms(h['ttft_ms_median'])}** "
                      f"(median across all test lengths).")
+    elif h.get("ttft_first_token_ms_median") is not None:
+        plain.append(f"- First (thinking) token arrives after "
+                     f"**{fmt_ms(h['ttft_first_token_ms_median'])}** "
+                     "— no answer word was produced before the cap.")
     if reasoning and h.get("ttft_first_token_ms_median") is not None:
         plain.append(f"- First token (thinking included) arrives after **{fmt_ms(h['ttft_first_token_ms_median'])}** "
                      f"(median across all test lengths).")
-    plain.append(f"- Every answer was capped at {m['output_tokens']} tokens; "
-                 f"each size tested {m['measure_runs']} times (plus {m.get('warmup_runs', 1)} warm-up, discarded).")
+    budgets = sorted({pt.get("output_tokens") or m["output_tokens"] for pt in doc["points"]})
+    if len(budgets) == 1:
+        cap_txt = f"Every answer was capped at {budgets[0]} tokens"
+    else:
+        cap_txt = ("Answers were capped at " + "/".join(str(b) for b in budgets) +
+                   " tokens (the cap was raised where thinking consumed the whole budget)")
+    plain.append(f"- {cap_txt}; each size tested {m['measure_runs']} times "
+                 f"(plus {m.get('warmup_runs', 1)} warm-up, discarded).")
     _p_total = sum(
         float((pt.get("total_ms") or {}).get("mean")) * int(pt.get("runs_ok") or 0)
         for pt in doc["points"] if (pt.get("total_ms") or {}).get("mean") is not None and pt.get("runs_ok")

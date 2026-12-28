@@ -1,4 +1,9 @@
-"""Scoring: deterministic checks for structured tasks, LLM judge for open tasks."""
+"""Scoring: deterministic checks for the quality standard.
+
+Structured/tool/agent answers are scored by exact-match checkers. There is no
+LLM-judge path; prose grading was removed because it was self-judged and
+non-discriminating.
+"""
 
 from __future__ import annotations
 
@@ -76,53 +81,3 @@ def score_structured(task: dict, content: str, native_calls: list[dict] | None =
     detail = f"parsed={json.dumps(parsed)[:200]}"
 
     return {"correct": ok, "detail": detail}
-
-
-JUDGE_SYSTEM_PROMPT = (
-    "You are a strict but fair evaluator. You will be given a TASK, a MODEL "
-    "RESPONSE, and a RUBRIC with dimensions. For EACH dimension in the rubric, "
-    "score 0 to 1 in 0.25 steps based ONLY on the rubric criterion. "
-    'Return JSON: {"scores": {"<dimension>": <number>}, "justification": "<one short sentence>"}'
-)
-
-
-def build_judge_messages(task: dict, response_text: str) -> list[dict]:
-    rubric_lines = "\n".join(f"- {k}: {v}" for k, v in task["judge_rubric"].items())
-    user = (
-        f"TASK:\n{task['messages'][-1]['content']}\n\n"
-        f"MODEL RESPONSE:\n{response_text}\n\n"
-        f"RUBRIC:\n{rubric_lines}\n\n"
-        "Score each dimension now."
-    )
-    return [
-        {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
-        {"role": "user", "content": user},
-    ]
-
-
-def parse_judge_scores(content: str, dimensions: list[str]) -> dict | None:
-    """Parse judge output into {dim: float}; None if unparseable."""
-    parsed = extract_json(content)
-    if not isinstance(parsed, dict):
-        return None
-    raw = parsed.get("scores", {})
-    out: dict[str, float] = {}
-    for dim in dimensions:
-        v = raw.get(dim)
-        try:
-            v = float(v)
-        except (TypeError, ValueError):
-            continue
-        out[dim] = max(0.0, min(1.0, v))
-    return out or None
-
-
-def score_open(task: dict, content: str) -> dict:
-    """Placeholder scoring for open tasks BEFORE the judge runs.
-
-    The actual LLM-judge call happens in runner.py (it needs a client); this
-    function only provides the deterministic part of the record so results
-    are uniform.
-    """
-    dims = list(task["judge_rubric"].keys())
-    return {"dimensions": dims, "scores": None, "detail": "pending judge"}

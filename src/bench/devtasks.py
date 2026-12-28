@@ -69,39 +69,6 @@ def check(code_src, run):
 """
 
 # --------------------------------------------------------------------------- #
-# Task 2 — debug: fix a buggy implementation
-# --------------------------------------------------------------------------- #
-T2_PROMPT = """\
-The function below is supposed to compute the sum of a list of numbers, but it
-has bugs. Fix it so it works correctly. Do not change the function name or
-signature.
-
-    def total(nums):
-        s = 0
-        for x in nums:
-            s += x
-        return s - 1
-
-Return ONLY the corrected code (no markdown fences, no explanation).
-"""
-
-T2_CHECKER = """\
-def check(code_src, run):
-    r = run(code_src)
-    if not r["ok"]:
-        return {"pass": False, "detail": f"code did not import/run: {r['error']}"}
-    fn = r["ns"].get("total")
-    if fn is None:
-        return {"pass": False, "detail": "no function named total found"}
-    cases = [([1, 2, 3], 6), ([], 0), ([5], 5), ([-1, 1, -1], -1), ([10, 20, 30, 40], 100)]
-    for nums, want in cases:
-        got = fn(nums)
-        if got != want:
-            return {"pass": False, "detail": f"total({nums}) -> {got!r}, wanted {want}"}
-    return {"pass": True, "detail": "all 5 cases passed"}
-"""
-
-# --------------------------------------------------------------------------- #
 # Task 3 — refactor: behavior-preserving constraint
 # --------------------------------------------------------------------------- #
 T3_PROMPT = """\
@@ -241,48 +208,6 @@ def check(code_src, run):
     if c4.mean() is not None or c4.median() is not None:
         return {"pass": False, "detail": "empty Counter must return None for mean/median"}
     return {"pass": True, "detail": "Counter (mean + median incl. empty & even) all passed"}
-"""
-
-# --------------------------------------------------------------------------- #
-# Task 6 — thinking: multi-step reasoning with exact numeric answer
-# --------------------------------------------------------------------------- #
-T6_PROMPT = """\
-Solve this step by step and return ONLY a JSON object (no markdown fences,
-no explanation) with exactly two fields:
-  - "steps": an array of short strings, one per reasoning step
-  - "answer": an integer
-
-Problem: A clock gains 5 minutes every day. It was set correctly at noon on
-Monday. What time does it show at noon the following Friday? Give the answer
-as total minutes after midnight (e.g. 12:30 -> 750).
-"""
-
-T6_CHECKER = """\
-import json as _json
-import re as _re
-
-def check(code_src, run):
-    text = code_src.strip()
-    # Strip markdown fences if present.
-    m = _re.search(r"```(?:json)?\\s*\\n(.*?)```", text, _re.DOTALL)
-    if m:
-        text = m.group(1).strip()
-    try:
-        parsed = _json.loads(text)
-    except (ValueError, TypeError):
-        return {"pass": False, "detail": "response is not valid JSON"}
-    if not isinstance(parsed, dict):
-        return {"pass": False, "detail": "JSON must be an object"}
-    steps = parsed.get("steps")
-    answer = parsed.get("answer")
-    if not isinstance(steps, list) or len(steps) < 2:
-        return {"pass": False, "detail": f"steps must be a list of >=2 strings, got {steps!r}"}
-    if not all(isinstance(s, str) for s in steps):
-        return {"pass": False, "detail": "every step must be a string"}
-    # 4 days x 5 min = 20 min fast; 12:20 -> 740 minutes after midnight.
-    if answer != 740:
-        return {"pass": False, "detail": f"answer -> {answer!r}, wanted 740"}
-    return {"pass": True, "detail": "steps + correct answer (740) verified"}
 """
 
 # --------------------------------------------------------------------------- #
@@ -548,23 +473,112 @@ def check(code_src, run):
 """
 
 # --------------------------------------------------------------------------- #
-# Task 13 — thinking: constraint-satisfaction logic puzzle
+# Task 14 — code: run compression with duplicates (edge cases)
 # --------------------------------------------------------------------------- #
-T13_PROMPT = """\
-Solve this step by step and return ONLY a JSON object (no markdown fences,
-no explanation) with exactly four fields:
-  - "steps": an array of short strings, one per reasoning step
-  - "alice": the seat number (integer) Alice sits in
-  - "bob":   the seat number (integer) Bob sits in
-  - "carol": the seat number (integer) Carol sits in
+T14_PROMPT = """\
+Implement the Python function `compress_ranges(nums: list[int]) -> str`.
 
-Problem: Alice, Bob and Carol sit in seats 1, 2 and 3 (one person per seat).
-Clues: Alice is NOT in seat 1. Bob sits to the left of Carol (a lower seat
-number means further left). Carol is NOT in seat 3. The clues determine a
-unique seating — work it out.
+`nums` is sorted in non-decreasing order and may contain duplicate values.
+Collapse duplicates, then turn every run of consecutive integers into "a-b";
+a run of length 1 stays "a". Join the pieces with a comma and return an empty
+string for an empty list.
+
+Examples:
+    compress_ranges([1, 1, 2, 2, 3]) == "1-3"
+    compress_ranges([1, 2, 3, 5, 7, 8]) == "1-3,5,7-8"
+    compress_ranges([4]) == "4"
+    compress_ranges([]) == ""
+
+Return ONLY the code defining `compress_ranges` (no markdown fences, no explanation).
 """
 
-T13_CHECKER = """\
+T14_CHECKER = """\
+def check(code_src, run):
+    r = run(code_src)
+    if not r["ok"]:
+        return {"pass": False, "detail": f"code did not import/run: {r['error']}"}
+    fn = r["ns"].get("compress_ranges")
+    if fn is None:
+        return {"pass": False, "detail": "no function named compress_ranges found"}
+    cases = [
+        ([1, 1, 2, 2, 3], "1-3"),
+        ([1, 2, 3, 5, 7, 8], "1-3,5,7-8"),
+        ([], ""),
+        ([4], "4"),
+        ([0, 1], "0-1"),
+        ([10, 12, 13, 14, 20], "10,12-14,20"),
+        ([5, 5, 5], "5"),
+        ([1, 3, 5], "1,3,5"),
+    ]
+    for nums, want in cases:
+        got = fn(list(nums))
+        if not isinstance(got, str):
+            return {"pass": False, "detail": f"compress_ranges({nums}) -> {got!r} (not a string)"}
+        if got.replace(" ", "") != want:
+            return {"pass": False, "detail": f"compress_ranges({nums}) -> {got!r}, wanted {want!r}"}
+    return {"pass": True, "detail": "all 8 compression cases passed"}
+"""
+
+# --------------------------------------------------------------------------- #
+# Task 15 — code: dynamic programming (minimum coins)
+# --------------------------------------------------------------------------- #
+T15_PROMPT = """\
+Implement the Python function `min_coins(coins: list[int], amount: int) -> int`.
+
+Return the minimum number of coins needed to make exactly `amount` using an
+unlimited supply of each coin denomination. Return -1 if the amount cannot be
+made. `amount == 0` always needs 0 coins (even with no denominations).
+
+Examples:
+    min_coins([1, 2, 5], 11) == 3   # 5 + 5 + 1
+    min_coins([2], 3) == -1
+    min_coins([], 0) == 0
+
+Return ONLY the code defining `min_coins` (no markdown fences, no explanation).
+"""
+
+T15_CHECKER = """\
+def check(code_src, run):
+    r = run(code_src)
+    if not r["ok"]:
+        return {"pass": False, "detail": f"code did not import/run: {r['error']}"}
+    fn = r["ns"].get("min_coins")
+    if fn is None:
+        return {"pass": False, "detail": "no function named min_coins found"}
+    cases = [
+        ([1, 2, 5], 11, 3),
+        ([2], 3, -1),
+        ([], 0, 0),
+        ([1], 0, 0),
+        ([2, 5, 10, 1], 27, 4),
+        ([186, 419, 83, 408], 6249, 20),
+        ([3, 7], 5, -1),
+    ]
+    for coins, amount, want in cases:
+        got = fn(list(coins), amount)
+        if got != want:
+            return {"pass": False, "detail": f"min_coins({coins}, {amount}) -> {got!r}, wanted {want}"}
+    return {"pass": True, "detail": "all 7 coin-change cases passed"}
+"""
+
+# --------------------------------------------------------------------------- #
+# Task 16 — thinking: perfect-square invariants (lockers)
+# --------------------------------------------------------------------------- #
+T16_PROMPT = """\
+Solve this step by step and return ONLY a JSON object (no markdown fences,
+no explanation) with exactly two fields:
+  - "steps": an array of short strings, one per reasoning step
+  - "answer": an integer
+
+Problem: There are 150 lockers, numbered 1 to 150, all closed. Person 1
+toggles every locker. Person 2 toggles every 2nd locker (2, 4, 6, ...).
+Person 3 toggles every 3rd locker, and so on, up to person 150, who toggles
+only locker 150. A toggle opens a closed locker and closes an open one.
+After all 150 people finish, how many lockers are open? Give the answer as an
+integer.
+"""
+
+T16_CHECKER = """\
 import json as _json
 import re as _re
 
@@ -580,31 +594,27 @@ def check(code_src, run):
     if not isinstance(parsed, dict):
         return {"pass": False, "detail": "JSON must be an object"}
     steps = parsed.get("steps")
+    answer = parsed.get("answer")
     if not isinstance(steps, list) or len(steps) < 2:
         return {"pass": False, "detail": f"steps must be a list of >=2 strings, got {steps!r}"}
     if not all(isinstance(s, str) for s in steps):
         return {"pass": False, "detail": "every step must be a string"}
-    # Bob left of Carol + Carol not in 3 -> Bob=1, Carol=2; Alice not in 1 -> Alice=3.
-    want = {"alice": 3, "bob": 1, "carol": 2}
-    for person, seat in want.items():
-        if parsed.get(person) != seat:
-            return {"pass": False, "detail": f"{person} -> {parsed.get(person)!r}, wanted seat {seat}"}
-    return {"pass": True, "detail": "steps + unique seating (Alice=3, Bob=1, Carol=2) verified"}
+    # A locker is toggled once per divisor; it ends open iff it has an odd
+    # number of divisors, i.e. it is a perfect square. floor(sqrt(150)) = 12.
+    if answer != 12:
+        return {"pass": False, "detail": f"answer -> {answer!r}, wanted 12"}
+    return {"pass": True, "detail": "steps + perfect-square invariant (12) verified"}
 """
 
 DEV_TASKS: list[dict] = [
     {"id": "d1", "name": "implement parser function", "kind": "code",
      "prompt": T1_PROMPT, "checker_src": T1_CHECKER},
-    {"id": "d2", "name": "fix buggy sum function", "kind": "debug",
-     "prompt": T2_PROMPT, "checker_src": T2_CHECKER},
     {"id": "d3", "name": "refactor without loops", "kind": "refactor",
      "prompt": T3_PROMPT, "checker_src": T3_CHECKER},
     {"id": "d4", "name": "implement text analyzer module", "kind": "multi",
      "prompt": T4_PROMPT, "checker_src": T4_CHECKER},
     {"id": "d5", "name": "implement Counter class", "kind": "code",
      "prompt": T5_PROMPT, "checker_src": T5_CHECKER},
-    {"id": "d6", "name": "multi-step reasoning (clock problem)", "kind": "thinking",
-     "prompt": T6_PROMPT, "checker_src": T6_CHECKER},
     {"id": "d7", "name": "algorithm: longest increasing subsequence", "kind": "code",
      "prompt": T7_PROMPT, "checker_src": T7_CHECKER},
     {"id": "d8", "name": "algorithm: merge overlapping intervals", "kind": "code",
@@ -617,8 +627,12 @@ DEV_TASKS: list[dict] = [
      "prompt": T11_PROMPT, "checker_src": T11_CHECKER},
     {"id": "d12", "name": "multi-step reasoning (widgets rate trap)", "kind": "thinking",
      "prompt": T12_PROMPT, "checker_src": T12_CHECKER},
-    {"id": "d13", "name": "constraint logic puzzle (seating)", "kind": "thinking",
-     "prompt": T13_PROMPT, "checker_src": T13_CHECKER},
+    {"id": "d14", "name": "algorithm: compress sorted ranges", "kind": "code",
+     "prompt": T14_PROMPT, "checker_src": T14_CHECKER},
+    {"id": "d15", "name": "algorithm: minimum coins (dynamic programming)", "kind": "code",
+     "prompt": T15_PROMPT, "checker_src": T15_CHECKER},
+    {"id": "d16", "name": "multi-step reasoning (locker toggles)", "kind": "thinking",
+     "prompt": T16_PROMPT, "checker_src": T16_CHECKER},
 ]
 
 

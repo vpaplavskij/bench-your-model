@@ -27,8 +27,7 @@ class RunConfig:
     timeout_s: float = 300.0
     max_tokens: int = 4096
     temperature: float = 0.0
-    judge_model: str | None = None
-    suite: str = "all"  # "structured" | "open" | "all"
+    suite: str = "all"  # "structured" | "agent" | "all"
     root: str = "results"  # results live under <root>/<model>/
     task_ids: list[str] = field(default_factory=list)  # empty = all tasks
 
@@ -39,10 +38,6 @@ class RunConfig:
     reasoning_budget: int | None = None
     preserve_thinking: bool | None = None
     context_length: int | None = None
-
-    def resolve_judge(self) -> str:
-        """Judge model defaults to the model under test."""
-        return self.judge_model or self.model
 
     def settings(self) -> dict:
         """The server-side settings block stored in every run document's meta."""
@@ -93,11 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "timeout, not a total per-request limit (default: 300)")
     p.add_argument("--max-tokens", type=int, default=4096)
     p.add_argument("--temperature", type=float, default=0.0)
-    p.add_argument("--judge-model", default=None,
-                   help="Model used for LLM-judge scoring (default: model under test)")
-    p.add_argument("--suite", choices=["structured", "agent", "open", "all"], default="all")
+    p.add_argument("--suite", choices=["structured", "agent", "all"], default="all")
     p.add_argument("--task", action="append", default=[], metavar="ID",
-                   help="Run only specific task IDs (repeatable), e.g. --task s1 --task o2")
+                   help="Run only specific task IDs (repeatable), e.g. --task s2 --task a1")
     p.add_argument("--root", default="results",
                    help="Results root; results live under <root>/<model>/ (default: ./results)")
     add_settings_args(p)
@@ -113,7 +106,6 @@ def parse_args(argv: list[str] | None = None) -> RunConfig:
         timeout_s=args.timeout,
         max_tokens=args.max_tokens,
         temperature=args.temperature,
-        judge_model=args.judge_model,
         suite=args.suite,
         root=args.root,
         task_ids=list(args.task),

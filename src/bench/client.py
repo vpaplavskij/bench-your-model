@@ -13,6 +13,7 @@ class ChatResult:
 
     ok: bool
     content: str = ""
+    reasoning: str = ""                  # concatenated thinking/reasoning deltas
     tool_calls: list[dict] = field(default_factory=list)
     raw_finish_reason: str | None = None
     error: str | None = None
@@ -237,6 +238,7 @@ class BenchClient:
         first_token_at: float | None = None
         first_content_at: float | None = None
         pieces: list[str] = []
+        reasoning_pieces: list[str] = []
         # Native tool-call deltas arrive as partial fragments that must be
         # merged by index (OpenAI streaming contract); llama.cpp sends the full
         # call in one chunk, which this handles trivially.
@@ -292,6 +294,7 @@ class BenchClient:
                             # ttft_first_token_ms records the real prefill end,
                             # and all_samples measures the thinking phase too.
                             res.reasoning_chunks += 1
+                            reasoning_pieces.append(reasoning)
                             if first_token_at is None:
                                 first_token_at = now
                             all_samples.append(StreamSample(t=now))
@@ -323,6 +326,7 @@ class BenchClient:
         if res.completion_tokens is None:
             res.completion_tokens = len(pieces) or res.stream_chunks
         res.content = "".join(pieces)
+        res.reasoning = "".join(reasoning_pieces)
         res.tool_calls = _finalize_tool_calls(tc_index)
         res.total_ms = (time.perf_counter() - t_start) * 1000
         if first_token_at is not None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import statistics
-import sys
 import time
 from datetime import datetime, timezone
 
@@ -12,7 +11,7 @@ from .client import BenchClient
 from .config import RunConfig
 from .version import HARNESS_REV
 from .humanize import fmt_ms, fmt_tps, glossary_md, pct
-from .scoring import build_judge_messages, parse_judge_scores, score_open, score_structured
+from .scoring import score_structured
 from .tasks import tasks_for_suite
 from .textutil import strip_think
 
@@ -43,52 +42,27 @@ def run_benchmark(cfg: RunConfig) -> dict:
 
     tasks = [t for t in tasks_for_suite(cfg.suite) if not cfg.task_ids or t["id"] in cfg.task_ids]
     records: list[dict] = []
-    judge_model = cfg.resolve_judge()
-    if judge_model == cfg.model:
-        print("WARNING: LLM judge = model under test (self-assessment). Pass --judge-model "
-              "to score open tasks with a different model.", file=sys.stderr)
 
-    # A --judge-model different from the model under test needs its own client;
-    # otherwise the model under test would judge itself even when the flag is set.
-    judge_client = client
-    judge_available = True
-    if cfg.judge_model and cfg.judge_model != cfg.model:
-        avail = server_info.get("available_models")
-        if avail and cfg.judge_model not in avail:
-            judge_available = False
-            print(f"WARNING: --judge-model '{cfg.judge_model}' is not served by "
-                  f"{cfg.endpoint} — open tasks cannot be judged.", file=sys.stderr)
-        else:
-            judge_client = BenchClient(
-                endpoint=cfg.endpoint, model=cfg.judge_model, api_key=cfg.api_key,
-                timeout_s=cfg.timeout_s, max_tokens=cfg.max_tokens, temperature=0.0,
-            )
+    # Warm the server once so the first scored task is not a cold-start outlier
+    # (the first scored task used to be 2–5× slower than the second).
+    try:
+        client.chat([{"role": "user", "content": "Reply with OK."}], max_tokens=8)
+    except Exception:
+        pass
 
     print(f"Running {len(tasks)} task(s) against {cfg.endpoint} (model={cfg.model})")
     for task in tasks:
-        rec = _run_task(client, cfg, task, judge_model, judge_client, judge_available)
+        rec = _run_task(client, cfg, task)
         records.append(rec)
         status = "OK " if rec["request_ok"] else "ERR"
         score = rec.get("score") or {}  # absent when the request failed
         score_txt = ""
         if rec["suite"] == "structured" and rec["request_ok"]:
             score_txt = "correct" if score.get("correct") else "WRONG"
-        elif score.get("scores"):
-            avg = sum(score["scores"].values()) / len(score["scores"])
-            score_txt = f"judge={avg:.2f}"
         print(f"  [{status}] {task['id']} {task['name']}: ttft={fmt_ms(rec['ttft_ms'])} "
               f"total={fmt_ms(rec['total_ms'])} {score_txt}")
 
-    unjudged = [r for r in records if r["suite"] == "open" and r["request_ok"]
-                and not (r.get("score") or {}).get("scores")]
-    if unjudged:
-        err = (unjudged[0].get("judge") or {}).get("error") or "judge output could not be parsed"
-        print(f"WARNING: {len(unjudged)} open task(s) could not be judged — {err}. "
-              "Their writing-quality scores are missing, not zero.", file=sys.stderr)
-
     client.close()
-    if judge_client is not client:
-        judge_client.close()
     return _assemble(cfg, server_info, records)
 
 
@@ -212,8 +186,7 @@ def _run_agent_task(client: BenchClient, cfg: RunConfig, task: dict) -> dict:
     return rec
 
 
-def _run_task(client: BenchClient, cfg: RunConfig, task: dict, judge_model: str,
-              judge_client: BenchClient | None = None, judge_available: bool = True) -> dict:
+def _run_task(client: BenchClient, cfg: RunConfig, task: dict) -> dict:
     # Agent tasks run their own multi-turn loop.
     if task.get("kind") == "agent":
         return _run_agent_task(client, cfg, task)
@@ -252,26 +225,6 @@ def _run_task(client: BenchClient, cfg: RunConfig, task: dict, judge_model: str,
     # Deterministic scoring for structured tasks
     if task["suite"] == "structured" and res.ok:
         rec["score"] = score_structured(task, answer, native_calls=res.tool_calls)
-    elif task["suite"] == "open" and res.ok:
-        rec["score"] = score_open(task, answer)
-        if not judge_available:
-            rec["judge"] = {"model": judge_model,
-                            "error": f"judge model '{judge_model}' not served by endpoint"}
-        elif judge_client is None:
-            rec["judge"] = {"model": judge_model, "error": "no judge client"}
-        else:
-            # LLM judge (skipped if the model under test is not usable as judge)
-            jres = judge_client.chat(build_judge_messages(task, answer))
-            if jres.ok:
-                scores = parse_judge_scores(jres.content, rec["score"]["dimensions"])
-                rec["judge"] = {"model": judge_model, "raw": jres.content[:500]}
-                if scores:
-                    rec["score"]["scores"] = scores
-                    rec["score"]["detail"] = "judged"
-                else:
-                    rec["judge"]["error"] = "judge output could not be parsed"
-            else:
-                rec["judge"] = {"model": judge_model, "error": jres.error}
     return rec
 
 
@@ -279,7 +232,6 @@ def _assemble(cfg: RunConfig, server_info: dict, records: list[dict]) -> dict:
     ok_reqs = [r for r in records if r["request_ok"]]
     # Harness checker bugs are not the model's: excluded from accuracy scoring.
     structured = [r for r in ok_reqs if r["suite"] == "structured" and not r.get("checker_error")]
-    open_tasks = [r for r in ok_reqs if r["suite"] == "open"]
 
     def _ms(vals: list) -> dict:
         vals = [v for v in vals if v is not None]
@@ -294,14 +246,6 @@ def _assemble(cfg: RunConfig, server_info: dict, records: list[dict]) -> dict:
 
     n_struct = len(structured)
     correct = sum(1 for r in structured if r.get("score", {}).get("correct"))
-
-    judge_scores: dict[str, list[float]] = {}
-    for r in open_tasks:
-        s = r.get("score", {}).get("scores") or {}
-        for dim, v in s.items():
-            judge_scores.setdefault(dim, []).append(v)
-    judge_means = {d: round(statistics.mean(v), 3) for d, v in judge_scores.items() if v}
-    open_unjudged = sum(1 for r in open_tasks if not r.get("score", {}).get("scores"))
 
     return {
         "meta": {
@@ -331,8 +275,6 @@ def _assemble(cfg: RunConfig, server_info: dict, records: list[dict]) -> dict:
                 "accuracy": round(correct / n_struct, 3) if n_struct else None,
             },
             "checker_errors": sum(1 for r in records if r.get("checker_error")),
-            "judge_dimension_means": judge_means or None,
-            "open_unjudged": open_unjudged,
         },
     }
 
@@ -352,17 +294,6 @@ def render_markdown(doc: dict) -> str:
     if st["n"]:
         plain.append(f"- Quiz with exact answers: got **{st['correct']} of {st['n']}** right "
                      f"({pct(st['accuracy'])}).")
-    judge = s.get("judge_dimension_means") or {}
-    if judge:
-        best = max(judge.values())
-        plain.append(f"- Writing quality (judged by a second model, 0-1): "
-                     f"**{best:.2f}** on every dimension — {best:.2f}/1.00."
-                     if all(abs(v - best) < 0.005 for v in judge.values()) else
-                     f"- Writing quality (judged by a second model, 0-1): "
-                     f"{', '.join(f'{k} {v:.2f}' for k, v in judge.items())}.")
-    if s.get("open_unjudged"):
-        plain.append(f"- {s['open_unjudged']} open task(s) could not be judged — "
-                     "their writing-quality scores are missing, not zero.")
     if s["ttft_ms"]["median"] is not None:
         plain.append(f"- Speed: first word after **{fmt_ms(s['ttft_ms']['median'])}** on average; "
                      f"full answer in {fmt_ms(s['total_ms']['median'])}.")
@@ -393,9 +324,6 @@ def render_markdown(doc: dict) -> str:
         lines.append(f"- accuracy: **{st['correct']}/{st['n']}** ({pct(st['accuracy'])})")
     else:
         lines.append("- no structured tasks run")
-    if judge:
-        lines += ["", "## Writing quality (open tasks, judged 0-1)", ""]
-        lines += [f"- {dim}: **{v:.2f}**" for dim, v in judge.items()]
     lines += ["", "## Per-task detail", "",
               "| task | what it tests | result | first word | total time | what happened |",
               "|---|---|---|---|---|---|"]
@@ -407,10 +335,7 @@ def render_markdown(doc: dict) -> str:
             result = "✓ correct" if score.get("correct") else "✗ wrong"
             why = _plain_structured_why(r)
         else:
-            vals = (score or {}).get("scores") or {}
-            avg = sum(vals.values()) / len(vals) if vals else None
-            result = f"✓ {avg:.2f}/1.00" if avg is not None else "-"
-            why = "judged by second model" if avg is not None else "-"
+            result, why = "-", "unscored"
         lines.append(f"| {r['task_id']} | {r.get('name', '')} | {result} "
                      f"| {fmt_ms(r['ttft_ms'])} | {fmt_ms(r['total_ms'])} | {why} |")
     lines += glossary_md()
