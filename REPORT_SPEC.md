@@ -47,19 +47,24 @@ results/<MODEL>-<QUANT>/
 - If you don't know the quant, the harness still writes to `results/<MODEL>/`
   (no suffix) and warns on stderr; backfill per §6 afterwards.
 
-Folder layout (unchanged):
+Folder layout:
 
 ```
 results/unsloth_Qwen3.8-27B-GGUF-IQ3_S/
   2026-11-09T15-30-12Z/     # one subfolder per run (UTC timestamp)
-    quality.json / perf.json / dev.json
-    quality.md   / perf.md   / dev.md
+    quality.json / perf.json / dev.json / ab.json
+    quality.md   / perf.md   / dev.md   / ab.md
+    compare.md               # cross-run table for this run
+    report.md                # consolidated report (run card, scores, caveats)
+    run-status.json          # running / completed / aborted + completed standards
+    # ab-work/ is removed after the run; --keep-work keeps it for local audit
 ```
 
 ## 3. Where the settings are recorded
 
 Every new run records the settings block in its **run documents** —
-`quality.json` / `perf.json` / `dev.json` each carry `meta.settings`:
+`quality.json` / `perf.json` / `dev.json` / `ab.json` each carry
+`meta.settings`:
 
 ```json
 "settings": {
@@ -74,6 +79,18 @@ Every new run records the settings block in its **run documents** —
 A field you omitted on the CLI is stored as `null` and rendered as
 `not recorded`.
 
+Each standard's files are written atomically (`.tmp` + rename), so an
+interrupted run never leaves a 0-byte document that looks recorded.
+`bench all` also maintains `run-status.json`; `aborted` there means the run
+was interrupted (the `completed` list names the standards already written).
+`compare.md` shows such runs with `⛔` and excludes them from the ranking.
+
+`report.md` is a view built from the four JSON documents (and `run-status.json`)
+by `bench report`; it must not introduce numbers that are absent from them.
+`ab-work/` contains hidden tests and reference code, so it is deleted after the
+run unless `--keep-work` is passed. Never expose `results/` to a model under
+test: the JSON also contains that model's raw answers.
+
 Each document also carries `meta.harness_rev` — an integer stamp of the
 harness itself (see `src/bench/version.py`), bumped whenever scoring or metric
 definitions change. Runs recorded before stamping exist are treated as rev 1;
@@ -82,12 +99,12 @@ comparable). This is harness metadata, not a server setting.
 
 ## 4. What each run document must state
 
-Each standard's markdown (`quality.md`, `perf.md`, `dev.md`) starts with the
-model (server id), endpoint and date, and states a **Total execution time**
-line for its own standard:
+Each standard's markdown (`quality.md`, `perf.md`, `dev.md`, `ab.md`) starts
+with the model (server id), endpoint and date, and states a **Total execution
+time** line for its own standard:
 
-- `quality.md` / `dev.md`: exact sum of the measured per-task `total_ms`
-  values in that document.
+- `quality.md` / `dev.md` / `ab.md`: exact sum of the measured per-task
+  `total_ms` values in that document.
 - `perf.md`: points store only aggregates, so its share is estimated as
   `sum over points of total_ms.mean × runs_ok`.
 
@@ -100,6 +117,8 @@ them from the `.json` files when you need to state what was tested.
 - [ ] The results folder name ends in `-<QUANT>` matching that flag.
 - [ ] Each run's `*.json` has `meta.settings` with all five keys present
       (`null` allowed only for genuinely unknown values).
+- [ ] `run-status.json` says `completed` (or the run is a deliberate partial
+      run, which `compare.md` flags as `⛔`/`†`).
 - [ ] Each standard's `*.md` states its own **Total execution time** line.
 - [ ] Quant/reasoning values match the **server's** startup (Unsloth Studio /
       llama.cpp), not the agent harness that ran the benchmark.
